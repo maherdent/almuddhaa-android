@@ -4846,7 +4846,33 @@ class ClinicHandler(BaseHTTPRequestHandler):
             f"<button onclick=\"document.getElementById('delConfirm').dataset.id='{s['id']}';confirmDel('حذف هذه الجلسة؟','/api/delete_session',true)\" class='btn btn-red btn-sm'>حذف</button></td></tr>"
             for s in ss
         ]) or "<tr><td colspan='9' style='text-align:center;color:#999;padding:16px'>لا توجد جلسات</td></tr>"
-        lr = ''.join([f"<tr><td>{l['send_date'] or ''}</td><td>{l['lab_name'] or ''}</td><td>{l['work_type'] or ''}</td><td>{l['tooth_number'] or ''}</td><td>{l['total_price'] or 0}$</td><td>{l['paid'] or 0}$</td><td><span class='badge {'badge-red' if _n(l['total_price'])>_n(l['paid']) else 'badge-green'}'>{round(_n(l['total_price'])-_n(l['paid']),2)}$</span></td><td><button onclick=\"document.getElementById('delConfirm').dataset.id='{l['id']}';confirmDel('حذف طلب المخبر؟','/api/delete_lab',true)\" class='btn btn-red btn-sm'>حذف</button> <a href='/lab/{l["id"]}' class='btn btn-blue btn-sm'>عرض</a></td></tr>" for l in ls]) or "<tr><td colspan='8' style='text-align:center;color:#999;padding:16px'>لا توجد أعمال مخبر</td></tr>"
+        lr_rows = []
+        for l in ls:
+            lab_total = _n(l['total_price'])
+            lab_paid = _n(l['paid'])
+            lab_balance = round(lab_total - lab_paid, 2)
+            lab_badge_class = 'badge-red' if lab_total > lab_paid else 'badge-green'
+            lr_rows.append(
+                "<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td>"
+                "<td>{4}$</td><td>{5}$</td>"
+                "<td><span class='badge {6}'>{7}$</span></td>"
+                "<td><button onclick=\"document.getElementById('delConfirm').dataset.id='{8}';"
+                "confirmDel('حذف طلب المخبر؟','/api/delete_lab',true)\" "
+                "class='btn btn-red btn-sm'>حذف</button> "
+                "<a href='/lab/{9}' class='btn btn-blue btn-sm'>عرض</a></td></tr>".format(
+                    l['send_date'] or '',
+                    l['lab_name'] or '',
+                    l['work_type'] or '',
+                    l['tooth_number'] or '',
+                    lab_total,
+                    lab_paid,
+                    lab_badge_class,
+                    lab_balance,
+                    l['id'],
+                    l['id']
+                )
+            )
+        lr = ''.join(lr_rows) or "<tr><td colspan='8' style='text-align:center;color:#999;padding:16px'>لا توجد أعمال مخبر</td></tr>"
         # Patient photos (inline gallery + upload)
         p_photos = conn.execute("SELECT * FROM patient_photos WHERE patient_id=? ORDER BY id DESC", (pid,)).fetchall()
         photo_gallery_html = ''
