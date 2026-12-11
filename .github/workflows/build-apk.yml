@@ -1,0 +1,95 @@
+name: Build Al-Muddhaa Android APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python for Chaquopy
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      # Keep the debug signing identity stable between workflow runs where cache is available.
+      - name: Restore debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: almuddhaa-debug-signing-v1
+
+      - name: Validate embedded Python sources
+        run: python -m py_compile app/src/main/python/*.py tools/export_termux_backup.py
+
+      - name: Inject non-private license configuration
+        env:
+          LICENSE_SERVER_URL: ${{ vars.LICENSE_SERVER_URL }}
+          LICENSE_PUBLIC_PEM: ${{ secrets.LICENSE_PUBLIC_PEM }}
+        run: |
+          python - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          config = {
+              "service_url": os.environ.get("LICENSE_SERVER_URL", "").strip().rstrip("/"),
+              "mailbox_email": "",
+              "imap_host": "imap.gmail.com",
+              "imap_port": 993,
+              "imap_password": ""
+          }
+          for target in [
+              Path("app/src/main/assets/license_client.json"),
+              Path("app/src/main/python/license_client.json.example")
+          ]:
+              target.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+          public_key = os.environ.get("LICENSE_PUBLIC_PEM", "")
+          if public_key.strip():
+              Path("app/src/main/assets/license_public.pem").write_text(public_key.strip() + "\n", encoding="utf-8")
+          PYCODE
+
+      - name: Build debug APK
+        run: gradle --no-daemon clean :app:assembleDebug
+
+      - name: Verify APK output and embedded Android features
+        run: |
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'lib/arm64-v8a'
+          unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -q 'assets/chaquopy'
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: almuddhaa-android-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub release for version tags
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/debug/app-debug.apk
+          generate_release_notes: true

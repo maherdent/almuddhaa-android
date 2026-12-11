@@ -1,0 +1,27 @@
+.gradle/
+.idea/
+**/build/
+local.properties
+*.iml
+.DS_Store
+*.jks
+*.keystore
+secrets/
+
+# Clinic/private runtime data — never commit patient or license files
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.zip
+clinicdata/
+license_client.json
+license_public.pem
+clinic_license.json
+clinic_trial_token.json
+license_state.json
+.clinic_*
+.device_id
+.license_device_id
+*.log
