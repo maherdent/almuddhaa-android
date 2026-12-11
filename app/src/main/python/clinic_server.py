@@ -9001,21 +9001,29 @@ VE_renderLabSection();
             balance += _n(r['total_price']) - _n(r['paid'])
             running.insert(0, balance)
 
+
         can_del = self._can('delete')
-        tr = ''.join([
-            f"""<tr>
-            <td>{entries[i]['entry_date'] or ''}</td>
-            <td>{entries[i]['item_name'] or ''}</td>
-            <td>{entries[i]['quantity'] or ''}</td>
-            <td>{_n(entries[i]['total_price']):,.0f}</td>
-            <td style="color:green">{_n(entries[i]['paid']):,.0f}</td>
-            <td><span class="badge {'badge-red' if _n(entries[i]['total_price'])>_n(entries[i]['paid']) else 'badge-green'}">{_n(entries[i]['total_price'])-_n(entries[i]['paid']):,.0f}</span></td>
+        tr_rows = []
+        for i, entry in enumerate(entries):
+            entry_id = str(entry['id'])
+            delete_btn = (
+                f"""<button class="btn btn-red btn-sm" onclick="document.getElementById('delConfirm').dataset.id='{entry_id}';confirmDel('حذف الإدخال؟','/api/delete_inventory',true)">حذف</button>"""
+                if can_del else ""
+            )
+            tr_rows.append(f"""<tr>
+            <td>{entry['entry_date'] or ''}</td>
+            <td>{entry['item_name'] or ''}</td>
+            <td>{entry['quantity'] or ''}</td>
+            <td>{_n(entry['total_price']):,.0f}</td>
+            <td style="color:green">{_n(entry['paid']):,.0f}</td>
+            <td><span class="badge {'badge-red' if _n(entry['total_price'])>_n(entry['paid']) else 'badge-green'}">{_n(entry['total_price'])-_n(entry['paid']):,.0f}</span></td>
             <td style="{'color:red;font-weight:bold' if running[i]>0 else 'color:green'}">{running[i]:,.0f}</td>
             <td>
-              <a href="/inventory/{entries[i]['id']}/edit" class="btn btn-gray btn-sm">تعديل</a>
-              {'<button class="btn btn-red btn-sm" onclick="document.getElementById(\'delConfirm\').dataset.id=\''+str(entries[i]['id'])+'\';confirmDel(\'حذف الإدخال؟\',\'/api/delete_inventory\',true)">حذف</button>' if can_del else ''}
-            </td></tr>"""
-            for i in range(len(entries))])
+              <a href="/inventory/{entry_id}/edit" class="btn btn-gray btn-sm">تعديل</a>
+              {delete_btn}
+            </td></tr>""")
+        tr = ''.join(tr_rows)
+
 
         cl_info = f'<span class="badge {"badge-red" if cl and due>cl else "badge-green"}">حد الائتمان: {cl:,.0f} | المستخدم: {due:,.0f} ({due/cl*100:.0f}%)</span>' if cl else ''
 
