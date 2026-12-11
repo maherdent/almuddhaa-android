@@ -10297,7 +10297,7 @@ VE_renderLabSection();
           <a href="/audit" class="btn btn-gray">\u0625\u0639\u0627\u062f\u0629 \u062a\u0639\u064a\u064a\u0646</a>
         </form>
         <table><tr><th>\u0627\u0644\u062a\u0627\u0631\u064a\u062e</th><th>\u0627\u0644\u0625\u062c\u0631\u0627\u0621</th><th>\u0627\u0644\u062c\u062f\u0648\u0644</th><th>ID</th><th>\u0627\u0644\u0645\u0633\u062a\u062e\u062f\u0645</th><th>\u0627\u0644\u062a\u0641\u0627\u0635\u064a\u0644</th></tr>
-        {tr or "<tr><td colspan='6' style='text-align:center;color:#999;padding:20px'>\u0644\u0627 \u062a\u0648\u062c\u062f \u0633\u062c\u0644\u0627\u062a</td></tr>"}
+        {tr or "<tr><td colspan='6' style='text-align:center;color:#999;padding:20px'>لا توجد سجلات</td></tr>"}
         </table></div>"""))
 
     def pg_export(self, conn):
