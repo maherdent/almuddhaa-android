@@ -29,7 +29,7 @@ chaquopy {
             install 'cryptography==42.0.8'
             install 'reportlab==4.3.1'
             install 'arabic-reshaper==3.0.0'
-            install 'python-bidi==0.6.6'
+            install 'python-bidi==0.4.2'
         }
     }
 }
