@@ -26,7 +26,7 @@ chaquopy {
     defaultConfig {
         version = '3.11'
         pip {
-            install 'cryptography==44.0.2'
+            install 'cryptography==42.0.8'
             install 'reportlab==4.3.1'
             install 'arabic-reshaper==3.0.0'
             install 'python-bidi==0.6.6'
