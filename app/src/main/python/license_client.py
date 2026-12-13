@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """عميل ترخيص نظام العيادة: تسجيل الجهاز، قراءة رسالة المطوّر، والتحقق من التوقيع."""
-import os, json, uuid, time, sys, platform, sqlite3, urllib.request, urllib.error
+import os, json, uuid, time, sys, platform, sqlite3
 import imaplib, email, email.utils, base64, logging, smtplib, secrets, hashlib
 from email.message import EmailMessage
 from pathlib import Path
@@ -71,21 +71,33 @@ def _settings(db_path):
     if not os.path.exists(db_path): return out
     try:
         c = sqlite3.connect(db_path, timeout=5)
-        rows = c.execute("SELECT key,value FROM app_settings WHERE key IN ('email_sync_address','email_sync_password','email_sync_imap_host','email_sync_imap_port','license_service_url')").fetchall()
+        rows = c.execute("SELECT key,value FROM app_settings WHERE key IN ('email_sync_address','email_sync_password','email_sync_imap_host','email_sync_imap_port')").fetchall()
         c.close(); out = {str(k): str(v or '') for k,v in rows}
     except Exception: pass
     return out
 
 def _cfg(db_path):
+    """Email-only licensing configuration. No service URL is read or used."""
     p = _paths(db_path)
     cfg = _read_json(p['config'], {})
-    s = _settings(db_path)
+    # Remove the obsolete HTTP endpoint from existing installations without
+    # disturbing mailbox credentials or any other user configuration.
+    if 'service_url' in cfg:
+        cfg.pop('service_url', None)
+        _write_json(p['config'], cfg)
+    settings = _settings(db_path)
+    mailbox = (os.environ.get('CLINIC_LICENSE_EMAIL') or cfg.get('mailbox_email')
+               or settings.get('email_sync_address', '')).strip()
+    password = (os.environ.get('CLINIC_LICENSE_IMAP_PASSWORD') or cfg.get('imap_password')
+                or settings.get('email_sync_password', ''))
     return {
-        'service_url': (os.environ.get('CLINIC_LICENSE_URL') or cfg.get('service_url') or s.get('license_service_url','')).rstrip('/'),
-        'email': os.environ.get('CLINIC_LICENSE_EMAIL') or cfg.get('mailbox_email') or s.get('email_sync_address',''),
-        'password': os.environ.get('CLINIC_LICENSE_IMAP_PASSWORD') or cfg.get('imap_password') or s.get('email_sync_password',''),
-        'imap_host': os.environ.get('CLINIC_LICENSE_IMAP_HOST') or cfg.get('imap_host') or s.get('email_sync_imap_host','imap.gmail.com'),
-        'imap_port': int(os.environ.get('CLINIC_LICENSE_IMAP_PORT') or cfg.get('imap_port') or s.get('email_sync_imap_port') or 993),
+        'email': mailbox,
+        'password': password,
+        'imap_host': os.environ.get('CLINIC_LICENSE_IMAP_HOST') or cfg.get('imap_host') or settings.get('email_sync_imap_host') or 'imap.gmail.com',
+        'imap_port': int(os.environ.get('CLINIC_LICENSE_IMAP_PORT') or cfg.get('imap_port') or settings.get('email_sync_imap_port') or 993),
+        'smtp_host': os.environ.get('CLINIC_LICENSE_SMTP_HOST') or cfg.get('smtp_host') or 'smtp.gmail.com',
+        'smtp_port': int(os.environ.get('CLINIC_LICENSE_SMTP_PORT') or cfg.get('smtp_port') or 465),
+        'smtp_password': os.environ.get('CLINIC_LICENSE_SMTP_PASSWORD') or cfg.get('smtp_password') or password,
     }
 
 def _trial_write(db_path, record):
@@ -172,149 +184,202 @@ def verify_license_file(db_path, license_obj=None):
         return True, 'الترخيص المحلي صحيح.', payload
     except Exception as ex: return False, str(ex), None
 
-def _post_json(url, payload, timeout=12):
-    raw = json.dumps(payload).encode('utf-8')
-    req = urllib.request.Request(url, data=raw, headers={'Content-Type':'application/json','Accept':'application/json'}, method='POST')
-    with urllib.request.urlopen(req, timeout=timeout) as r: return json.loads(r.read().decode('utf-8'))
+def _smtp_send(db_path, to_addr, subject, body, profile=None):
+    """Send a licensing message through the configured mailbox using SMTP/TLS."""
+    cfg = _cfg(db_path)
+    profile = profile if isinstance(profile, dict) else {}
+    sender = str(profile.get('clinic_email') or cfg.get('email') or '').strip()
+    password = str(profile.get('smtp_password') or cfg.get('smtp_password') or '')
+    host = str(profile.get('smtp_host') or cfg.get('smtp_host') or 'smtp.gmail.com').strip()
+    port = int(profile.get('smtp_port') or cfg.get('smtp_port') or 465)
+    if not sender or not password:
+        raise RuntimeError('بيانات SMTP غير مكتملة. أدخل بريد العيادة وكلمة مرور تطبيق البريد.')
+    if port not in (465, 587):
+        raise ValueError('منفذ SMTP يجب أن يكون 465 أو 587.')
+    msg = EmailMessage()
+    msg['From'] = sender
+    msg['To'] = to_addr
+    msg['Subject'] = subject
+    msg.set_content(body)
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=25) as server:
+            server.login(sender, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=25) as server:
+            server.ehlo(); server.starttls(); server.ehlo()
+            server.login(sender, password)
+            server.send_message(msg)
+
+
+def _send_developer_request(db_path, request_type, data, profile=None):
+    """Send a machine-readable request by email; the developer replies with a signed JSON attachment."""
+    clinic_id, device_id = get_identity(db_path)
+    request_id = uuid.uuid4().hex
+    envelope = {
+        'protocol': 'clinic-license-email-v1',
+        'request_type': str(request_type),
+        'request_id': request_id,
+        'sent_at': datetime.now(timezone.utc).isoformat(),
+        'clinic_id': clinic_id,
+        'device_id': device_id,
+        'data': data if isinstance(data, dict) else {},
+    }
+    body = json.dumps(envelope, ensure_ascii=False, sort_keys=True, indent=2)
+    subject = f'[{LICENSE_SUBJECT_TAG}] {request_type.upper()} {clinic_id} {device_id}'
+    _smtp_send(db_path, DEVELOPER_EMAIL, subject, body, profile=profile)
+    return request_id
+
 
 def register_device(db_path):
-    """Legacy automatic registration is deliberately disabled in this release."""
-    _log(db_path,'legacy automatic license request blocked; explicit user action required')
-    return False, 'لا يُرسل طلب الترخيص تلقائياً. استخدم زر «طلب الترخيص الآن» في صفحة التسجيل والترخيص.'
+    """No automatic registration. Registration is sent only after explicit UI confirmation."""
+    _log(db_path, 'automatic registration blocked; waiting for explicit user action')
+    return False, 'لن يُرسل طلب التسجيل تلقائياً. استخدم صفحة تسجيل العيادة.'
 
 
 def check_license_email(db_path):
-    cfg = _cfg(db_path); p = _paths(db_path)
+    """Fetch developer replies; accept only signed JSON objects bound to this device."""
+    cfg = _cfg(db_path)
+    paths = _paths(db_path)
     if not cfg['email'] or not cfg['password']:
-        return False, 'بيانات صندوق البريد غير مكتملة في إعدادات مزامنة البريد.'
+        return False, 'بيانات IMAP غير مكتملة في إعدادات البريد.'
     clinic_id, device_id = get_identity(db_path)
-    M = None
+    mail = None
     try:
-        M = imaplib.IMAP4_SSL(cfg['imap_host'], cfg['imap_port'], timeout=25)
-        M.login(cfg['email'], cfg['password']); M.select('INBOX')
-        typ, data = M.search(None, 'FROM', '"' + DEVELOPER_EMAIL + '"', 'SUBJECT', '"' + LICENSE_SUBJECT_TAG + '"')
-        if typ != 'OK': return False, 'تعذر البحث في صندوق البريد.'
-        state = _read_json(p['state'], {})
-        seen_uids = set(state.get('license_email_uids', []))
-        scanned_uids = []
+        mail = imaplib.IMAP4_SSL(cfg['imap_host'], cfg['imap_port'], timeout=25)
+        mail.login(cfg['email'], cfg['password'])
+        mail.select('INBOX')
+        typ, data = mail.search(None, 'FROM', '"' + DEVELOPER_EMAIL + '"', 'SUBJECT', '"' + LICENSE_SUBJECT_TAG + '"')
+        if typ != 'OK':
+            return False, 'تعذر البحث في صندوق البريد.'
+        state = _read_json(paths['state'], {})
+        seen = set(str(x) for x in state.get('license_email_uids', []))
         for uid in (data[0].split() if data and data[0] else []):
             uid_s = uid.decode() if isinstance(uid, bytes) else str(uid)
-            if uid_s in seen_uids: continue
-            scanned_uids.append(uid_s)
-            typ2, parts = M.fetch(uid, '(RFC822)')
-            if typ2 != 'OK' or not parts or not parts[0]: continue
-            msg = email.message_from_bytes(parts[0][1])
-            sender = email.utils.parseaddr(msg.get('From',''))[1].strip().lower()
-            if sender != DEVELOPER_EMAIL.lower():
+            if uid_s in seen:
                 continue
-            subject = str(email.header.make_header(email.header.decode_header(msg.get('Subject',''))))
-            if LICENSE_SUBJECT_TAG not in subject: continue
-            for part in msg.walk():
-                if part.get_content_maintype() == 'multipart': continue
-                filename = part.get_filename() or ''
-                if not filename.lower().endswith('.json'): continue
+            typ2, parts = mail.fetch(uid, '(RFC822)')
+            if typ2 != 'OK' or not parts or not parts[0]:
+                continue
+            message = email.message_from_bytes(parts[0][1])
+            sender = email.utils.parseaddr(message.get('From', ''))[1].strip().lower()
+            subject = str(email.header.make_header(email.header.decode_header(message.get('Subject', ''))))
+            if sender != DEVELOPER_EMAIL.lower() or LICENSE_SUBJECT_TAG not in subject:
+                continue
+            accepted = False
+            for part in message.walk():
+                if part.get_content_maintype() == 'multipart':
+                    continue
+                filename = (part.get_filename() or '').lower()
+                if not filename.endswith('.json'):
+                    continue
                 raw = part.get_payload(decode=True)
-                if not raw or len(raw) > 64*1024: continue
-                try: obj = json.loads(raw.decode('utf-8'))
-                except Exception: continue
-                ok, reason, payload = verify_license_file(db_path, obj)
-                if not ok: _log(db_path, 'license email rejected: %s', reason); continue
-                _write_json(p['license'], obj)
-                state = _read_json(p['state'], {})
-                state['license_email_uids'] = (state.get('license_email_uids', []) + [uid_s])[-300:]
-                state['last_server_check'] = datetime.now(timezone.utc).isoformat()
-                _write_json(p['state'], state)
-                _log(db_path, 'license accepted from developer email license_id=%s', payload.get('license_id'))
-                return True, 'تم استلام رسالة الترخيص والتحقق منها وتفعيل الجهاز.'
-        if scanned_uids:
-            state['license_email_uids'] = (state.get('license_email_uids', []) + scanned_uids)[-300:]
-            _write_json(p['state'], state)
-        return False, 'لم تصل رسالة ترخيص صالحة من عنوان المطوّر المحدد بعد.'
+                if not raw or len(raw) > 64 * 1024:
+                    continue
+                try:
+                    signed = json.loads(raw.decode('utf-8'))
+                    payload = verify_signed_object(db_path, signed)
+                except Exception as ex:
+                    _log(db_path, 'signed email attachment rejected: %r', ex)
+                    continue
+                fmt = payload.get('format')
+                if payload.get('device_id') != device_id:
+                    _log(db_path, 'signed email ignored: device mismatch format=%s', fmt)
+                    continue
+                if fmt == 'clinic-registration-v1':
+                    required = ('clinic_id', 'clinic_name', 'clinic_start_date', 'request_id')
+                    registration_meta = _read_json(paths['registration'], {})
+                    if not all(payload.get(k) for k in required):
+                        continue
+                    if registration_meta.get('registration_request_id') and payload.get('request_id') != registration_meta.get('registration_request_id'):
+                        continue
+                    result = {'clinic_id': payload['clinic_id'], 'clinic_name': payload['clinic_name'],
+                              'clinic_start_date': payload['clinic_start_date']}
+                    _save_clinic_registration(db_path, result, payload.get('contact_email') or cfg['email'],
+                                               _read_json(paths['registration'], {}).get('profile'))
+                    _log(db_path, 'signed clinic registration accepted clinic_id=%s', payload['clinic_id'])
+                    accepted = True
+                elif fmt == 'clinic-trial-v1':
+                    current_state = _read_json(paths['state'], {})
+                    if (payload.get('clinic_id') != clinic_id or
+                        payload.get('request_id') != current_state.get('trial_request_id')):
+                        continue
+                    try:
+                        start = datetime.fromisoformat(payload['trial_started_at']).astimezone(timezone.utc)
+                        end = datetime.fromisoformat(payload['trial_expires_at']).astimezone(timezone.utc)
+                    except Exception:
+                        continue
+                    if end - start != timedelta(hours=TRIAL_HOURS):
+                        _log(db_path, 'trial grant rejected: duration is not exactly 72 hours')
+                        continue
+                    _write_json(paths['trial_token'], signed)
+                    state['trial_request_pending'] = False
+                    _write_json(paths['state'], state)
+                    _log(db_path, 'signed 72-hour trial grant accepted expires=%s', payload.get('trial_expires_at'))
+                    accepted = True
+                elif fmt == 'clinic-license-v1':
+                    current_state = _read_json(paths['state'], {})
+                    ok, reason, lic = verify_license_file(db_path, signed)
+                    if (not ok or lic.get('clinic_id') != clinic_id or
+                        payload.get('request_id') != current_state.get('license_request_id')):
+                        _log(db_path, 'license email rejected: %s', reason)
+                        continue
+                    _write_json(paths['license'], signed)
+                    state = _read_json(paths['state'], {})
+                    state['last_server_check'] = datetime.now(timezone.utc).isoformat()
+                    state['explicit_license_request'] = False
+                    state['license_request_pending'] = False
+                    state.pop('revoked_license_id', None)
+                    _write_json(paths['state'], state)
+                    _log(db_path, 'signed license accepted license_id=%s', lic.get('license_id'))
+                    accepted = True
+                elif fmt == 'clinic-license-status-v1':
+                    license_ok, _, lic = verify_license_file(db_path)
+                    current_state = _read_json(paths['state'], {})
+                    if (not license_ok or payload.get('clinic_id') != clinic_id or
+                        payload.get('license_id') != lic.get('license_id') or
+                        payload.get('request_id') != current_state.get('status_request_id')):
+                        continue
+                    state = _read_json(paths['state'], {})
+                    state['last_server_check'] = datetime.now(timezone.utc).isoformat()
+                    state['last_signed_status'] = payload.get('status')
+                    state['status_license_id'] = lic.get('license_id')
+                    if payload.get('status') != 'active':
+                        state['revoked_license_id'] = lic.get('license_id')
+                    else:
+                        state.pop('revoked_license_id', None)
+                    _write_json(paths['state'], state)
+                    _log(db_path, 'signed license status accepted status=%s', payload.get('status'))
+                    accepted = True
+                if accepted:
+                    seen.add(uid_s)
+                    state = _read_json(paths['state'], {})
+                    state['license_email_uids'] = list(seen)[-300:]
+                    _write_json(paths['state'], state)
+                    return True, 'تم استلام رد المطوّر والتحقق من توقيعه وربطه بهذا الجهاز.'
+            # Do not mark messages without a recognized, valid signed attachment as processed.
+        return False, 'لا توجد رسالة رد موقّعة وصالحة جديدة من المطوّر.'
     except Exception as ex:
         _log(db_path, 'license IMAP check failed: %r', ex)
         return False, 'تعذر قراءة البريد: ' + str(ex)
     finally:
-        if M is not None:
-            try: M.logout()
+        if mail is not None:
+            try: mail.logout()
             except Exception: pass
 
-
 def upload_error_events(db_path, limit=50, force=False):
-    """Optional opt-in upload of ERROR/CRITICAL log entries to the manager dashboard.
-    Enable with diagnostics_upload_enabled=true in license_client.json.
-    Do not place patient data in application logs.
-    """
-    cfg = _read_json(_paths(db_path)['config'], {})
-    if not cfg.get('diagnostics_upload_enabled', False) and not force:
-        return False, 'diagnostic_upload_disabled'
-    p = _paths(db_path)
-    license_obj = _read_json(p['license'], None)
-    if not license_obj or not os.path.isfile(p['log']):
-        return False, 'license_or_log_missing'
-    try:
-        clinic_id, device_id = get_identity(db_path)
-        state = _read_json(p['state'], {})
-        sent = set(state.get('uploaded_error_hashes', []))
-        events = []
-        with open(p['log'], 'r', encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()[-3000:]
-        import re, hashlib
-        for line in lines:
-            parts = line.rstrip('\r\n').split(' | ', 3)
-            if len(parts) < 4 or parts[1].upper() not in ('ERROR', 'CRITICAL'):
-                continue
-            digest = hashlib.sha256(line.encode('utf-8', errors='replace')).hexdigest()
-            if digest in sent:
-                continue
-            message = parts[3][:900]
-            message = re.sub(r'(?i)(password|token|secret|authorization)\s*[:=]\s*\S+', r'\1=[REDACTED]', message)
-            message = re.sub(r'\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b', '[EMAIL]', message)
-            message = re.sub(r'(?<!\w)(?:\+?\d[\d ()-]{7,}\d)(?!\w)', '[PHONE]', message)
-            message = re.sub(r'\b\d{7,}\b', '[NUMBER]', message)
-            events.append({'severity': parts[1].upper(), 'code': parts[2][:100], 'message': message,
-                           'time': parts[0][:80], '_hash': digest})
-            if len(events) >= max(1, min(int(limit), 50)):
-                break
-        if not events and not force:
-            return True, 'no_new_errors'
-        payload_events = [{k:v for k,v in e.items() if k != '_hash'} for e in events]
-        cfg2 = _cfg(db_path)
-        if not cfg2['service_url']:
-            return False, 'service_url_missing'
-        result = _post_json(cfg2['service_url'] + '/v1/client-logs', {
-            'clinic_id': clinic_id, 'device_id': device_id,
-            'license': license_obj, 'events': payload_events
-        })
-        state['uploaded_error_hashes'] = (list(sent) + [e['_hash'] for e in events])[-500:]
-        _write_json(p['state'], state)
-        _log(db_path, 'diagnostic errors uploaded count=%s', result.get('accepted', 0))
-        return True, result
-    except Exception as ex:
-        _log(db_path, 'diagnostic error upload failed: %r', ex)
-        return False, str(ex)
-
+    """Diagnostics are intentionally disabled in the email-only licensing client."""
+    return False, 'diagnostics_upload_disabled'
 
 def heartbeat(db_path):
-    cfg = _cfg(db_path); p = _paths(db_path)
-    if not cfg['service_url']: return None, 'service_url_missing'
+    """No HTTP heartbeat exists. Signed status replies arrive as email attachments."""
     ok, reason, lic = verify_license_file(db_path)
-    if not ok: return None, reason
-    try:
-        result = _post_json(cfg['service_url'] + '/v1/heartbeat', {
-            'clinic_id':lic['clinic_id'],'device_id':lic['device_id'],'license_id':lic['license_id']})
-        payload = verify_signed_object(db_path, result)
-        if payload.get('format') != 'clinic-license-status-v1':
-            raise ValueError('صيغة استجابة التحقق غير مدعومة.')
-        if payload.get('clinic_id') != lic['clinic_id'] or payload.get('device_id') != lic['device_id'] or payload.get('license_id') != lic['license_id']:
-            raise ValueError('استجابة الخادم لا تطابق الترخيص المحلي.')
-        if payload.get('status') != 'active': return False, 'تم إيقاف هذا الترخيص من قبل المطوّر.'
-        state = _read_json(p['state'], {}); state['last_server_check'] = datetime.now(timezone.utc).isoformat(); _write_json(p['state'], state)
-        # Diagnostic upload is opt-in and sends only ERROR/CRITICAL log events.
-        upload_error_events(db_path, force=bool(payload.get('diagnostics_requested')))
-        return True, 'active'
-    except Exception as ex:
-        _log(db_path, 'heartbeat unavailable: %r', ex)
-        return None, str(ex)
+    if not ok:
+        return False, reason
+    state = _read_json(_paths(db_path)['state'], {})
+    if state.get('revoked_license_id') == lic.get('license_id'):
+        return False, 'تم إيقاف هذا الترخيص برسالة موقعة من المطوّر.'
+    return True, 'local_signed_license_valid'
 
 def _save_clinic_registration(db_path, result, email_addr, profile=None):
     p = _paths(db_path)
@@ -323,91 +388,135 @@ def _save_clinic_registration(db_path, result, email_addr, profile=None):
             'clinic_start_date':result['clinic_start_date'],'contact_email':email_addr,
             'registered_at':datetime.now(timezone.utc).isoformat()}
     if isinstance(profile, dict): meta['profile'] = {k:str(v)[:240] for k,v in profile.items() if k in ('clinic_address','clinic_phone','owner_name','owner_mobile','server_mobile','server_email','clinic_email','smtp_host','smtp_port')}
+    meta['registration_pending'] = False
     _write_json(p['registration'], meta)
+    state = _read_json(p['state'], {})
+    state['registration_request_pending'] = False
+    _write_json(p['state'], state)
     return meta
 
 def register_clinic_with_manager(db_path, clinic_name, email_addr, join_confirm=False, profile=None):
-    cfg = _cfg(db_path); _, device_id = get_identity(db_path)
-    existing=_read_json(_paths(db_path)['registration'],{})
+    """Send clinic registration request by SMTP; wait for signed IMAP registration reply."""
+    paths = _paths(db_path)
+    existing = _read_json(paths['registration'], {})
     if existing.get('clinic_id') and existing.get('clinic_name') and existing.get('clinic_name') != clinic_name.strip():
-        return {'error':'اسم العيادة مسجل مسبقاً ولا يمكن تغييره.'}
-    if not cfg['service_url']: return {'error':'عنوان خدمة الترخيص غير مضبوط في license_client.json.'}
-    if not os.path.isfile(_paths(db_path)['public']): return {'error':'ملف license_public.pem غير موجود بجانب قاعدة البيانات.'}
-    paths=_paths(db_path)
-    old_trial=_read_json(paths['trial'],None)
-    old_state=_read_json(paths['state'],{})
-    state_trial=old_state.get('trial') if isinstance(old_state,dict) else None
+        return {'error': 'اسم العيادة مسجل مسبقاً ولا يمكن تغييره.'}
+    if not os.path.isfile(paths['public']):
+        return {'error': 'ملف المفتاح العام license_public.pem غير موجود بجانب قاعدة البيانات.'}
+    old_trial = _read_json(paths['trial'], None)
+    old_state = _read_json(paths['state'], {})
+    state_trial = old_state.get('trial') if isinstance(old_state, dict) else None
     if old_trial is not None and state_trial is not None and old_trial != state_trial:
-        return {'error':'سجلا التجربة المحليان غير متطابقين؛ أوقف التسجيل واطلب مراجعة المطوّر حتى لا تُمدّد التجربة أو تُفقد بدايتها.'}
-    old_record=old_trial if isinstance(old_trial,dict) else state_trial
-    old_started=(old_record.get('started_at','') if isinstance(old_record,dict) else '')
-    if (os.path.exists(paths['trial']) or (isinstance(old_state,dict) and 'trial' in old_state)) and not old_started:
-        return {'error':'سجل التجربة السابق تالف؛ لا يمكن بدء تجربة جديدة تلقائياً.'}
-    payload={'clinic_name':clinic_name,'device_id':device_id,'device_name':platform.node() or 'Clinic device',
-             'platform':sys.platform,'contact_email':email_addr,'join_confirm':bool(join_confirm),
-             'legacy_trial_started_at':old_started,'existing_clinic_id':get_identity(db_path)[0]}
+        return {'error': 'سجلا التجربة المحليان غير متطابقين؛ أوقف التسجيل واطلب مراجعة المطوّر.'}
+    old_record = old_trial if isinstance(old_trial, dict) else state_trial
+    old_started = old_record.get('started_at', '') if isinstance(old_record, dict) else ''
+    if (os.path.exists(paths['trial']) or (isinstance(old_state, dict) and 'trial' in old_state)) and not old_started:
+        return {'error': 'سجل التجربة السابق تالف؛ لا يمكن بدء تجربة جديدة تلقائياً.'}
+    clean_profile = {k: str(v)[:240] for k, v in (profile or {}).items()
+                     if k in ('clinic_address', 'clinic_phone', 'owner_name', 'owner_mobile',
+                              'server_mobile', 'server_email', 'clinic_email', 'smtp_host', 'smtp_port')}
     try:
-        result=_post_json(cfg['service_url']+'/v1/clinic/register',payload)
-        if result.get('status')=='registered':
-            _save_clinic_registration(db_path,result,email_addr,profile)
-            _log(db_path,'clinic registered clinic_id=%s clinic_name=%s',result['clinic_id'],result['clinic_name'])
-        return result
+        request_id = _send_developer_request(db_path, 'REGISTER', {
+            'clinic_name': clinic_name.strip(), 'contact_email': email_addr,
+            'device_name': platform.node() or 'Clinic device', 'platform': sys.platform,
+            'join_confirm': bool(join_confirm), 'existing_clinic_id': get_identity(db_path)[0],
+            'legacy_trial_started_at': old_started, 'profile': clean_profile,
+        }, profile=profile)
+        meta = _read_json(paths['registration'], {})
+        meta.update({'clinic_name_pending': clinic_name.strip(), 'contact_email': email_addr,
+                     'profile': clean_profile, 'registration_request_id': request_id,
+                     'registration_pending': True})
+        _write_json(paths['registration'], meta)
+        state = _read_json(paths['state'], {})
+        state['registration_request_pending'] = True
+        _write_json(paths['state'], state)
+        _log(db_path, 'clinic registration email sent request_id=%s', request_id)
+        return {'status': 'registration_pending', 'request_id': request_id,
+                'message': 'أُرسل طلب تسجيل العيادة إلى المطوّر عبر البريد. انتظر رسالة التسجيل الموقّعة؛ لن تبدأ التجربة قبل وصولها.'}
     except Exception as ex:
-        _log(db_path,'clinic registration failed: %r',ex)
-        return {'error':'تعذر تسجيل العيادة: '+str(ex)}
+        _log(db_path, 'clinic registration email failed: %r', ex)
+        return {'error': 'تعذر إرسال طلب التسجيل عبر SMTP: ' + str(ex)}
 
 def start_registered_trial(db_path):
-    cfg=_cfg(db_path); p=_paths(db_path); meta=_read_json(p['registration'],{})
-    if not meta.get('clinic_id'): return False,'سجّل العيادة أولاً.'
-    if meta.get('profile') and not meta.get('developer_notice_sent'): return False,'يجب إتمام تأكيد البريد وإرسال بيانات التسجيل إلى المطوّر أولاً.'
-    license_ok, license_msg, _ = verify_license_file(db_path)
-    if license_ok: return False,'الترخيص مفعّل وصالح محلياً؛ لا حاجة إلى بدء التجربة مجدداً.'
+    """Explicitly request the one-time 72-hour signed trial by email."""
+    meta = _read_json(_paths(db_path)['registration'], {})
+    if not meta.get('clinic_id'):
+        return False, 'سجّل العيادة وانتظر رد التسجيل الموقّع أولاً.'
+    if meta.get('profile') and not meta.get('developer_notice_sent', True):
+        return False, 'لم يكتمل إرسال بيانات تسجيل العيادة إلى المطوّر.'
+    status, left, message = trial_status(db_path, create=False)
+    if status == 'active':
+        return True, message
+    if status == 'expired' and os.path.isfile(_paths(db_path)['trial_token']):
+        return False, 'انتهت التجربة الوحيدة الممنوحة لهذه العيادة؛ لا يمكن طلب تجربة جديدة.'
+    state = _read_json(_paths(db_path)['state'], {})
+    if state.get('trial_request_pending'):
+        return True, 'طلب بدء التجربة أُرسل سابقاً؛ ننتظر رمز التجربة الموقّع عبر البريد.'
     try:
-        result=_post_json(cfg['service_url']+'/v1/trial/start',{'clinic_id':meta['clinic_id'],'device_id':get_identity(db_path)[1],
-                           'clinic_name':meta.get('clinic_name',''),'clinic_start_date':meta.get('clinic_start_date','')})
-        token=result.get('trial')
-        payload=verify_signed_object(db_path,token)
-        if payload.get('clinic_id')!=meta['clinic_id'] or payload.get('device_id')!=get_identity(db_path)[1]:
-            raise ValueError('رمز التجربة لا يطابق هوية الجهاز.')
-        _write_json(p['trial_token'],token)
-        _log(db_path,'trial token received expires=%s',payload.get('trial_expires_at'))
-        return True,'بدأت التجربة. تنتهي في '+str(payload.get('trial_expires_at'))
+        request_id = _send_developer_request(db_path, 'START_TRIAL', {
+            'clinic_id': meta['clinic_id'], 'clinic_name': meta.get('clinic_name', ''),
+            'clinic_start_date': meta.get('clinic_start_date', ''),
+            'duration_hours': TRIAL_HOURS, 'user_confirmed': True,
+        })
+        state['trial_request_pending'] = True
+        state['trial_request_id'] = request_id
+        _write_json(_paths(db_path)['state'], state)
+        return True, 'أُرسل طلب بدء التجربة عبر البريد. تبدأ الساعات الـ72 فقط عند وصول رمز التجربة الموقّع والتحقق منه.'
     except Exception as ex:
-        _log(db_path,'trial start failed: %r',ex)
-        return False,'تعذر بدء التجربة: '+str(ex)
+        _log(db_path, 'trial request email failed: %r', ex)
+        return False, 'تعذر إرسال طلب التجربة عبر SMTP: ' + str(ex)
 
 def send_trial_ping(db_path):
-    cfg=_cfg(db_path); p=_paths(db_path); meta=_read_json(p['registration'],{})
-    if not cfg['service_url'] or not meta.get('clinic_id'): return False
-    trial,left,_=trial_status(db_path,create=False)
-    license_ok,_,lic=verify_license_file(db_path)
-    status='active' if trial=='active' else ('expired' if trial=='expired' else 'not_started')
-    lic_status='active' if license_ok else ('revoked_or_invalid' if os.path.isfile(p['license']) else 'unlicensed')
+    """Send a low-frequency trial status notice by email for the developer's records."""
+    meta = _read_json(_paths(db_path)['registration'], {})
+    if not meta.get('clinic_id'):
+        return False
+    state = _read_json(_paths(db_path)['state'], {})
+    last = state.get('last_trial_notice_sent_at')
     try:
-        _post_json(cfg['service_url']+'/v1/trial/ping',{'clinic_id':meta['clinic_id'],'device_id':get_identity(db_path)[1],
-                   'trial_status':status,'license_status':lic_status,'seconds_left':left})
+        if last and datetime.now(timezone.utc) - datetime.fromisoformat(last).astimezone(timezone.utc) < timedelta(hours=24):
+            return True
+    except Exception:
+        pass
+    trial, left, _ = trial_status(db_path, create=False)
+    license_ok, _, lic = verify_license_file(db_path)
+    try:
+        request_id = _send_developer_request(db_path, 'TRIAL_STATUS', {
+            'clinic_id': meta['clinic_id'], 'trial_status': trial,
+            'seconds_left': left, 'license_status': 'active' if license_ok else 'unlicensed',
+            'license_id': lic.get('license_id') if license_ok else None,
+        })
+        state['last_trial_notice_sent_at'] = datetime.now(timezone.utc).isoformat()
+        state['last_trial_notice_request_id'] = request_id
+        _write_json(_paths(db_path)['state'], state)
         return True
     except Exception as ex:
-        _log(db_path,'trial status ping failed: %r',ex); return False
+        _log(db_path, 'trial status email failed: %r', ex)
+        return False
 
 def submit_license_request(db_path, email_addr=''):
-    cfg=_cfg(db_path); p=_paths(db_path); meta=_read_json(p['registration'],{})
-    if not meta.get('clinic_id'): return False,'يجب تسجيل العيادة أولاً.'
-    if meta.get('profile') and not meta.get('developer_notice_sent'): return False,'يجب إتمام تأكيد البريد وإرسال بيانات التسجيل إلى المطوّر أولاً.'
+    """Send an explicit license request through SMTP; wait for signed license JSON by IMAP."""
+    paths = _paths(db_path)
+    meta = _read_json(paths['registration'], {})
+    if not meta.get('clinic_id'):
+        return False, 'يجب تسجيل العيادة وانتظار رد التسجيل الموقّع أولاً.'
+    state = _read_json(paths['state'], {})
+    if state.get('license_request_pending'):
+        return True, 'طلب الترخيص أُرسل سابقاً؛ ننتظر ملف الترخيص الموقّع عبر البريد.'
     try:
-        result=_post_json(cfg['service_url']+'/v1/request-license',{'clinic_id':meta['clinic_id'],'device_id':get_identity(db_path)[1],
-                             'contact_email':email_addr or meta.get('contact_email',''),'user_confirmed':True})
-        state=_read_json(p['state'],{}); state['explicit_license_request']=True; state['license_request_id']=result.get('request_id'); _write_json(p['state'],state)
-        _log(db_path,'explicit license request submitted request_id=%s',result.get('request_id'))
-        return True,result.get('message','تم إرسال طلب الترخيص بناءً على طلب المستخدم.')
+        request_id = _send_developer_request(db_path, 'REQUEST_LICENSE', {
+            'clinic_id': meta['clinic_id'], 'contact_email': email_addr or meta.get('contact_email', ''),
+            'user_confirmed': True,
+        })
+        state['explicit_license_request'] = True
+        state['license_request_pending'] = True
+        state['license_request_id'] = request_id
+        _write_json(paths['state'], state)
+        _log(db_path, 'explicit license request email sent request_id=%s', request_id)
+        return True, 'أُرسل طلب الترخيص إلى المطوّر عبر SMTP. سيُفعّل الجهاز بعد استلام ملف JSON الموقّع والتحقق منه عبر IMAP.'
     except Exception as ex:
-        _log(db_path,'explicit license request failed: %r',ex)
-        return False,'تعذر إرسال طلب الترخيص: '+str(ex)
-
-LICENSE_PORTAL_HTML = r'''<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>تسجيل العيادة والترخيص</title><style>body{font-family:Tahoma,Arial;background:#f3f5f7;color:#18212b;margin:0;padding:14px}.card{max-width:720px;margin:14px auto;background:white;border:1px solid #dce2e8;border-radius:14px;padding:18px}input,button{box-sizing:border-box;width:100%;padding:11px;margin:6px 0;border-radius:8px;border:1px solid #ccd4dc;font-size:15px}button{background:#1d5f91;color:white;border:0}button.alt{background:#536579}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:7px}small{color:#667085}#msg{white-space:pre-wrap;margin-top:12px}.hidden{display:none}</style><div class="card"><h2>تسجيل العيادة وإدارة الترخيص</h2><p>أدخل بيانات العيادة والبريد الإلكتروني. لن تبدأ التجربة ولن يُرسل طلب الترخيص قبل إتمام تأكيد استلام رسالة البريد وإرسال بيانات التسجيل إلى المطوّر.</p><div id="reg"><div class="grid"><div><label>اسم العيادة الثابت *</label><input id="clinic" maxlength="120" required></div><div><label>عنوان العيادة</label><input id="clinic_address"></div><div><label>رقم هاتف العيادة</label><input id="clinic_phone"></div><div><label>الاسم الثلاثي للطبيب الرئيسي *</label><input id="owner_name" required></div><div><label>جوال الطبيب صاحب العيادة</label><input id="owner_mobile"></div><div><label>جوال المخدّم</label><input id="server_mobile"></div><div><label>إيميل المخدّم</label><input id="server_email" type="email"></div><div><label>إيميل العيادة / بريد التواصل *</label><input id="email" type="email" required></div><div><label>كلمة مرور تطبيق البريد (لا تُحفظ)</label><input id="smtp_password" type="password" autocomplete="new-password"></div><div><label>خادم SMTP</label><input id="smtp_host" value="smtp.gmail.com"></div><div><label>منفذ SMTP</label><input id="smtp_port" type="number" value="465"></div></div><button onclick="sendCode()">إرسال رمز تأكيد البريد</button></div><div id="verify" class="hidden"><p>أُرسلت رسالة تحقق إلى بريد العيادة. أدخل الرمز الذي وصل إلى صندوق الوارد لتأكيد الاستلام.</p><input id="verify_code" inputmode="numeric" maxlength="6" placeholder="رمز التأكيد المكوّن من 6 أرقام"><button onclick="confirmRegistration(false)">تأكيد البريد وتسجيل العيادة</button></div><div id="join" class="hidden"><p id="joinmsg"></p><button onclick="confirmRegistration(true)">تأكيد أن الجهاز تابع للعيادة نفسها</button></div><div id="actions" class="hidden"><h3 id="clinicTitle"></h3><p id="clinicDate"></p><p>تم تأكيد البريد وإرسال بيانات التسجيل إلى المطوّر.</p><button id="trialBtn" onclick="act('/start-trial')">بدء التجربة المجانية (72 ساعة)</button><button id="requestBtn" class="alt" onclick="act('/request-license')">طلب الترخيص الآن</button><button class="alt" onclick="act('/cancel')">تأجيل وإيقاف التشغيل الآن</button></div><p id="msg"></p><small>لا تُرسل بيانات المرضى أو كلمات مرور البريد إلى مدير الترخيص أو المطوّر. كلمة مرور التطبيق تُستخدم مؤقتاً لإرسال البريد ولا تُحفظ.</small></div><script>
-let pendingProfile=null;function v(id){return document.getElementById(id).value.trim();}function profile(){return {clinic_name:v('clinic'),clinic_address:v('clinic_address'),clinic_phone:v('clinic_phone'),owner_name:v('owner_name'),owner_mobile:v('owner_mobile'),server_mobile:v('server_mobile'),server_email:v('server_email'),clinic_email:v('email'),contact_email:v('email'),smtp_password:v('smtp_password'),smtp_host:v('smtp_host')||'smtp.gmail.com',smtp_port:parseInt(v('smtp_port')||'465',10)};}async function sendCode(){let p=profile();if(!p.clinic_name||!p.owner_name||!p.clinic_email||!p.smtp_password){msg.textContent='يرجى إدخال اسم العيادة والطبيب الرئيسي والبريد وكلمة مرور تطبيق البريد.';return;}pendingProfile=p;msg.textContent='جارٍ إرسال رسالة التحقق...';try{let r=await fetch('/send-registration-code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});let j=await r.json();if(!r.ok||j.error){msg.textContent=j.error||'تعذر إرسال رمز التحقق';return;}reg.classList.add('hidden');verify.classList.remove('hidden');msg.textContent=j.message;}catch(e){msg.textContent='تعذر الاتصال: '+e.message;}}async function confirmRegistration(joinConfirm){if(!pendingProfile){msg.textContent='أعد إرسال رمز التحقق أولاً.';return;}let payload={...pendingProfile,code:v('verify_code'),join_confirm:joinConfirm};msg.textContent='جارٍ تأكيد البريد وتسجيل العيادة وإبلاغ المطوّر...';try{let r=await fetch('/confirm-registration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});let j=await r.json();if(j.status==='join_confirmation_required'){joinmsg.textContent=j.message+' الاسم: '+j.clinic_name+'، تاريخ بدء العيادة: '+j.clinic_start_date;document.getElementById('join').classList.remove('hidden');return;}if(!r.ok||j.error){msg.textContent=j.error||'تعذر إكمال التسجيل';return;}verify.classList.add('hidden');document.getElementById('join').classList.add('hidden');actions.classList.remove('hidden');clinicTitle.textContent=j.clinic_name;clinicDate.textContent='تاريخ بدء العيادة: '+j.clinic_start_date;msg.textContent=j.message||'اكتمل التسجيل.';pendingProfile=null;}catch(e){msg.textContent='تعذر الاتصال: '+e.message;}}async function act(path){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contact_email:v('email')})});let j=await r.json();msg.textContent=j.message||j.error||j.status||'تم';}async function loadState(){try{let r=await fetch('/status');let s=await r.json();if(s.registered&&s.developer_notice_sent){reg.classList.add('hidden');verify.classList.add('hidden');actions.classList.remove('hidden');clinicTitle.textContent=s.clinic_name;clinicDate.textContent='تاريخ بدء العيادة: '+s.clinic_start_date;let tb=document.getElementById('trialBtn'),rb=document.getElementById('requestBtn');if(s.license_status==='active'){msg.textContent='الترخيص مفعّل وصالح محلياً. لا حاجة إلى بدء التجربة أو إرسال طلب ترخيص جديد.';tb.hidden=true;rb.hidden=true;}else if(s.trial_status==='active'){msg.textContent='التجربة سارية. المتبقي: '+Math.floor(s.seconds_left/3600)+' ساعة و'+Math.floor((s.seconds_left%3600)/60)+' دقيقة.';tb.textContent='استعادة/متابعة التجربة الحالية';}else if(s.trial_status==='expired'){msg.textContent='انتهت التجربة. لا يمكن بدء تجربة جديدة لهذه العيادة.';tb.disabled=true;}else{msg.textContent='العيادة مسجلة. اختر بدء التجربة أو إرسال طلب الترخيص عند رغبتك.';}}}catch(e){msg.textContent='تعذر قراءة حالة التسجيل: '+e.message}}loadState();setInterval(loadState,15000);
-</script></html>
-'''
+        _log(db_path, 'explicit license request email failed: %r', ex)
+        return False, 'تعذر إرسال طلب الترخيص عبر SMTP: ' + str(ex)
 
 def start_license_portal(db_path):
     """Start localhost registration portal with email receipt verification."""
@@ -458,7 +567,7 @@ def start_license_portal(db_path):
                 trial,left,msg=trial_status(db_path,False); meta=_read_json(_paths(db_path)['registration'],{})
                 license_ok, license_message, _ = verify_license_file(db_path)
                 license_status = 'active' if license_ok else ('invalid' if os.path.isfile(_paths(db_path)['license']) else 'none')
-                self.reply({'registered':bool(meta.get('clinic_id')),'clinic_name':meta.get('clinic_name',''),'clinic_start_date':meta.get('clinic_start_date',''),'contact_email':meta.get('contact_email',''),'developer_notice_sent':bool(meta.get('developer_notice_sent')) or not bool(meta.get('profile')),'trial_status':trial,'seconds_left':left,'message':msg,'license_status':license_status,'license_message':license_message})
+                self.reply({'registered':bool(meta.get('clinic_id')),'registration_pending':bool(meta.get('registration_pending')),'clinic_name':meta.get('clinic_name') or meta.get('clinic_name_pending',''),'clinic_start_date':meta.get('clinic_start_date',''),'contact_email':meta.get('contact_email',''),'developer_notice_sent':True,'trial_status':trial,'trial_request_pending':bool(_read_json(_paths(db_path)['state'],{}).get('trial_request_pending')),'license_request_pending':bool(_read_json(_paths(db_path)['state'],{}).get('license_request_pending')),'seconds_left':left,'message':msg,'license_status':license_status,'license_message':license_message})
             else:self.reply({'error':'not_found'},404)
         def do_POST(self):
             try:
@@ -477,19 +586,19 @@ def start_license_portal(db_path):
                     if not entry or time.time()>entry['expires']: return self.reply({'error':'انتهت صلاحية رمز التحقق. أرسل رمزاً جديداً.'},400)
                     if not secrets.compare_digest(hashlib.sha256(code.encode()).hexdigest(),entry['code_hash']): return self.reply({'error':'رمز التحقق غير صحيح.'},400)
                     profile=entry['profile']; profile['smtp_password']=entry['smtp_password']
+                    # Store mailbox credentials in the app-private config so IMAP and SMTP
+                    # can continue after this one-time email verification. Never send them to developer.
+                    cfg_path=_paths(db_path)['config']; saved_cfg=_read_json(cfg_path,{})
+                    saved_cfg.update({'mailbox_email':profile['clinic_email'],'imap_password':entry['smtp_password'],
+                                      'smtp_password':entry['smtp_password'],'smtp_host':profile.get('smtp_host') or 'smtp.gmail.com',
+                                      'smtp_port':int(profile.get('smtp_port') or 465)})
+                    _write_json(cfg_path,saved_cfg)
+                    profile['smtp_password']=entry['smtp_password']
                     result=register_clinic_with_manager(db_path,profile['clinic_name'],profile['contact_email'],bool(x.get('join_confirm')),profile)
-                    if result.get('status')=='join_confirmation_required': return self.reply(result)
                     if result.get('error'): return self.reply(result,400)
-                    notice='بيانات تسجيل عيادة جديدة\n\n'+'\n'.join(f'{k}: {profile.get(k,"")}' for k in ('clinic_name','clinic_address','clinic_phone','owner_name','owner_mobile','server_mobile','server_email','clinic_email'))+'\n\nتم تأكيد استلام البريد عبر رمز تحقق. لا تتضمن الرسالة بيانات مرضى أو كلمات مرور.'
-                    try:
-                        smtp_send(profile,DEVELOPER_EMAIL,'تسجيل عيادة جديدة — '+profile['clinic_name'],notice)
-                        meta=_read_json(_paths(db_path)['registration'],{}); meta['profile']={k:v for k,v in profile.items() if k!='smtp_password'}; meta['developer_notice_sent']=True; meta['email_verified_at']=datetime.now(timezone.utc).isoformat(); _write_json(_paths(db_path)['registration'],meta)
-                    except Exception as mail_ex:
-                        meta=_read_json(_paths(db_path)['registration'],{}); meta['profile']={k:v for k,v in profile.items() if k!='smtp_password'}; meta['developer_notice_sent']=False; meta['email_verified_at']=datetime.now(timezone.utc).isoformat(); _write_json(_paths(db_path)['registration'],meta)
-                        _log(db_path,'developer registration notification failed: %r',mail_ex)
-                        return self.reply({'error':'تم تسجيل العيادة وتأكيد البريد، لكن تعذر إرسال بيانات التسجيل إلى المطوّر. تحقق من اتصال البريد وأعد المحاولة من بوابة التسجيل قبل بدء التجربة أو طلب الترخيص.'},502)
                     with lock: pending.pop('entry',None)
-                    return self.reply({'ok':True,'clinic_name':result.get('clinic_name',profile['clinic_name']),'clinic_start_date':result.get('clinic_start_date',''),'message':'تم تأكيد البريد وإرسال بيانات التسجيل إلى المطوّر. يمكنك الآن اختيار التجربة أو الترخيص.'})
+                    meta=_read_json(_paths(db_path)['registration'],{}); meta['email_verified_at']=datetime.now(timezone.utc).isoformat(); _write_json(_paths(db_path)['registration'],meta)
+                    return self.reply({'ok':True,'pending':True,'clinic_name':profile['clinic_name'],'message':result.get('message','أُرسل طلب التسجيل عبر البريد. انتظر رد المطوّر الموقّع.')})
                 if path=='/start-trial':
                     ok,msg=start_registered_trial(db_path); return self.reply({'ok':ok,'message':msg},200 if ok else 400)
                 if path=='/request-license':
@@ -529,85 +638,79 @@ def resolve_clinic_db_path(current_path):
     return target
 
 def validate_startup(db_path):
+    """Validate the local signature and the most recent signed email status."""
     ok, reason, payload = verify_license_file(db_path)
-    if not ok: return False, reason
-    online, detail = heartbeat(db_path)
-    if online is False: return False, detail
-    if online is True: return True, 'الترخيص نشط وتم التحقق منه عبر الخادم.'
+    if not ok:
+        return False, reason
     state = _read_json(_paths(db_path)['state'], {})
+    if state.get('revoked_license_id') == payload.get('license_id'):
+        return False, 'تم إيقاف هذا الترخيص برسالة حالة موقّعة من المطوّر.'
     last = state.get('last_server_check') or payload.get('issued_at')
-    try: last_dt = datetime.fromisoformat(last).astimezone(timezone.utc)
-    except Exception: return False, 'لم يسبق التحقق من الترخيص عبر الخادم؛ يلزم اتصال أولي.'
+    try:
+        last_dt = datetime.fromisoformat(last).astimezone(timezone.utc)
+    except Exception:
+        return False, 'لا يوجد تاريخ تحقق موثوق؛ يلزم استلام الترخيص أو رد حالة موقّع من المطوّر.'
     grace = max(0, int(payload.get('offline_grace_days', 0)))
     if datetime.now(timezone.utc) - last_dt <= timedelta(days=grace):
-        return True, f'تعذر الوصول إلى خادم الترخيص؛ يستمر العمل ضمن مهلة عدم الاتصال ({grace} يوماً).'
-    return False, 'انتهت مهلة العمل دون اتصال. اتصل بخادم الترخيص لإعادة التحقق.'
+        return True, 'الترخيص المحلي صحيح والتوقيع سليم.'
+    return False, f'انتهت مهلة التحقق البريدي ({grace} يوماً). اتصل بالبريد لاستلام رد حالة موقّع من المطوّر.'
 
 def ensure_license(db_path):
     global _RUNTIME_LICENSE_OK
-    p=_paths(db_path)
-    try: os.remove(p['cancel'])
+    paths = _paths(db_path)
+    try: os.remove(paths['cancel'])
     except FileNotFoundError: pass
     start_license_portal(db_path)
-    clinic_id,device_id=get_identity(db_path); cfg=_cfg(db_path)
-    _log(db_path,'license gate started clinic=%s device=%s',clinic_id,device_id)
-    license_file_present=os.path.isfile(p['license'])
-    local_license_valid=False
-    if license_file_present:
-        local_license_valid,local_license_msg,_=verify_license_file(db_path)
-    valid,msg=validate_startup(db_path)
-    registered=bool(_read_json(p['registration'],{}).get('clinic_id'))
-    if valid and registered:
-        _RUNTIME_LICENSE_OK=True; print('[License] '+msg); start_license_monitor(db_path); return True
-    if license_file_present and not local_license_valid:
-        _RUNTIME_LICENSE_OK=False; print('[License] يوجد ملف ترخيص غير صالح: '+local_license_msg)
-    # No automatic registration request and no automatic trial start.
-    meta=_read_json(p['registration'],{})
+    clinic_id, device_id = get_identity(db_path)
+    _log(db_path, 'email-only license gate started clinic=%s device=%s', clinic_id, device_id)
+    valid, message = validate_startup(db_path)
+    meta = _read_json(paths['registration'], {})
+    if valid and meta.get('clinic_id'):
+        _RUNTIME_LICENSE_OK = True
+        print('[License] ' + message)
+        start_license_monitor(db_path)
+        return True
+    trial_now, trial_left, trial_message = trial_status(db_path, create=False)
+    if meta.get('clinic_id') and trial_now == 'active' and not os.path.isfile(paths['license']):
+        _RUNTIME_LICENSE_OK = True
+        print('[License] ' + trial_message)
+        start_license_monitor(db_path)
+        return True
+    print('[License] الترخيص والتسجيل والتجربة تُدار حصراً عبر البريد الإلكتروني.')
     if not meta.get('clinic_id'):
-        print('[License] افتح صفحة التسجيل وأدخل اسم العيادة قبل بدء التجربة أو طلب الترخيص.')
+        print('[License] أكمل تسجيل العيادة من الصفحة، ثم انتظر رسالة التسجيل الموقّعة من المطوّر.')
     else:
-        print('[License] العيادة مسجلة. اختر بدء التجربة أو طلب الترخيص من الصفحة الثابتة.')
-    print('[License] لن يُرسل طلب ترخيص ولن تبدأ التجربة إلا بعد اختيارك صراحةً.')
-    requested=False; last_mail=0.0; last_ping=0.0
+        print('[License] العيادة مسجلة. اختر بدء التجربة أو طلب الترخيص من الصفحة.')
+    _RUNTIME_LICENSE_OK = False
+    last_check = 0.0
     while True:
-        if os.path.isfile(p['cancel']):
-            _RUNTIME_LICENSE_OK=False
-            _log(db_path,'user deferred license/trial decision')
+        if os.path.isfile(paths['cancel']):
+            _RUNTIME_LICENSE_OK = False
+            _log(db_path, 'user deferred license/trial decision')
             return False
-        # Trial starts only after the manager returns a signed grant.
-        trial,left,trial_msg=trial_status(db_path,create=False)
-        if trial=='active' and (not license_file_present or local_license_valid):
-            _RUNTIME_LICENSE_OK=True
-            print('[License] '+trial_msg+' المتبقي: %d ساعة و%d دقيقة.'%(left//3600,(left%3600)//60))
-            start_license_monitor(db_path); return True
-        if os.path.isfile(p['license']):
-            ok,reason,lic=verify_license_file(db_path)
-            if ok and _read_json(p['registration'],{}).get('clinic_id'):
-                ok2,reason2=validate_startup(db_path)
-                if ok2:
-                    _RUNTIME_LICENSE_OK=True; print('[License] '+reason2); start_license_monitor(db_path); return True
-        state=_read_json(p['state'],{})
-        if state.get('explicit_license_request'):
-            requested=True
-        if requested and time.monotonic()-last_mail>=60:
-            last_mail=time.monotonic()
-            ok,mail_msg=check_license_email(db_path)
-            if ok:
-                valid2,msg2=validate_startup(db_path)
-                if valid2:
-                    _RUNTIME_LICENSE_OK=True; print('[License] '+msg2); start_license_monitor(db_path); return True
-            _log(db_path,'explicit license request waiting: %s',mail_msg)
-        if time.monotonic()-last_ping>=60:
-            last_ping=time.monotonic(); send_trial_ping(db_path)
+        # Poll only the mailbox. A signed registration/trial/license/status attachment
+        # is the sole authority for state transitions.
+        if time.monotonic() - last_check >= POLL_SECONDS:
+            last_check = time.monotonic()
+            received, detail = check_license_email(db_path)
+            if received:
+                meta = _read_json(paths['registration'], {})
+                trial, left, trial_message = trial_status(db_path, create=False)
+                if meta.get('clinic_id') and trial == 'active' and not os.path.isfile(paths['license']):
+                    _RUNTIME_LICENSE_OK = True
+                    print('[License] ' + trial_message)
+                    start_license_monitor(db_path)
+                    return True
+                valid, message = validate_startup(db_path)
+                if valid and meta.get('clinic_id'):
+                    _RUNTIME_LICENSE_OK = True
+                    print('[License] ' + message)
+                    start_license_monitor(db_path)
+                    return True
         time.sleep(2)
 
-
 def start_license_monitor(db_path):
-    """Continuously enforce local trial expiry and signed licence validity.
-
-    The trial clock is checked locally before any IMAP/network operation, so
-    expiry cannot be delayed by a disconnected network or a stalled mailbox.
-    """
+    """Enforce expiry locally and exchange signed status messages by email only."""
     global _MONITOR_STARTED
     if _MONITOR_STARTED:
         return
@@ -616,62 +719,55 @@ def start_license_monitor(db_path):
     def loop():
         global _RUNTIME_LICENSE_OK
         last_mail_check = 0.0
-        last_trial_ping = 0.0
-        last_server_check = time.monotonic()
+        last_status_request = 0.0
         while True:
-            # Ten-second local enforcement window; no server is needed for trial expiry.
             time.sleep(10)
-            license_path = _paths(db_path)['license']
-
-            if not os.path.isfile(license_path):
-                trial, _, msg = trial_status(db_path, create=False)
+            paths = _paths(db_path)
+            # Trial expiry is enforced locally and cannot be extended by email delay.
+            if not os.path.isfile(paths['license']):
+                trial, _, message = trial_status(db_path, create=False)
                 if trial != 'active':
                     _RUNTIME_LICENSE_OK = False
-                    _log(db_path, 'local trial ended; stopping clinic process: %s', msg)
-                    print('[License] ' + str(msg) + ' سيتم إيقاف خادم العيادة الآن.')
+                    _log(db_path, 'local trial ended; stopping clinic process: %s', message)
+                    print('[License] ' + str(message) + ' سيتم إيقاف خادم العيادة الآن.')
                     os._exit(73)
-
-                # Trial telemetry is sent periodically; a network failure never extends the signed end time.
-                if time.monotonic() - last_trial_ping >= 60:
-                    last_trial_ping = time.monotonic()
-                    send_trial_ping(db_path)
-                # Mail polling is optional during the trial. Its failure or lack of
-                # connectivity never changes the locally calculated trial status.
-                if time.monotonic() - last_mail_check >= 60:
-                    last_mail_check = time.monotonic()
+                send_trial_ping(db_path)
+            else:
+                valid, message = validate_startup(db_path)
+                _RUNTIME_LICENSE_OK = bool(valid)
+                if not valid:
+                    _log(db_path, 'email-only license monitor blocked process: %s', message)
+                    print('[License] ' + str(message) + ' سيتم إيقاف خادم العيادة الآن.')
+                    os._exit(73)
+                # Ask the developer for a signed status response once per day.
+                if time.monotonic() - last_status_request >= 86400:
+                    last_status_request = time.monotonic()
                     try:
-                        check_license_email(db_path)
+                        _, _, lic = verify_license_file(db_path)
+                        request_id = _send_developer_request(db_path, 'CHECK_STATUS', {
+                            'clinic_id': lic['clinic_id'], 'license_id': lic['license_id'],
+                        })
+                        state = _read_json(paths['state'], {})
+                        state['status_request_id'] = request_id
+                        _write_json(paths['state'], state)
                     except Exception as ex:
-                        _log(db_path, 'license email monitor error: %r', ex)
-                # A valid licence may have arrived in the mailbox; verify it next cycle.
-                continue
-
-            # Check mail and server status once per minute; verify the signed
-            # local file every ten seconds so local expiry is still enforced promptly.
-            if time.monotonic() - last_mail_check >= 60:
+                        _log(db_path, 'signed status request email failed: %r', ex)
+            if time.monotonic() - last_mail_check >= POLL_SECONDS:
                 last_mail_check = time.monotonic()
                 try:
                     check_license_email(db_path)
+                    if os.path.isfile(paths['license']):
+                        valid, message = validate_startup(db_path)
+                        _RUNTIME_LICENSE_OK = bool(valid)
+                        if not valid:
+                            _log(db_path, 'license status email rejected startup: %s', message)
+                            print('[License] ' + str(message) + ' سيتم إيقاف خادم العيادة الآن.')
+                            os._exit(73)
                 except Exception as ex:
                     _log(db_path, 'license email monitor error: %r', ex)
 
-            license_ok, license_msg, _ = verify_license_file(db_path)
-            if not license_ok:
-                ok, msg = False, 'ملف الترخيص الموجود غير صالح: ' + license_msg
-            elif time.monotonic() - last_server_check >= 60:
-                last_server_check = time.monotonic()
-                ok, msg = validate_startup(db_path)
-            else:
-                ok, msg = True, 'local_signed_license_valid'
-
-            _RUNTIME_LICENSE_OK = bool(ok)
-            if not ok:
-                _log(db_path, 'license monitor blocked process: %s', msg)
-                print('[License] ' + str(msg) + ' سيتم إيقاف خادم العيادة الآن.')
-                os._exit(73)
-
     import threading
-    threading.Thread(target=loop, daemon=True, name='clinic-license-monitor').start()
+    threading.Thread(target=loop, daemon=True, name='clinic-license-email-monitor').start()
 
 def peer_license_header(db_path):
     obj = _read_json(_paths(db_path)['license'], None)

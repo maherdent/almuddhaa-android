@@ -1,7 +1,9 @@
 {
-  "service_url": "",
   "mailbox_email": "",
   "imap_host": "imap.gmail.com",
   "imap_port": 993,
-  "imap_password": ""
+  "imap_password": "",
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "smtp_password": ""
 }
