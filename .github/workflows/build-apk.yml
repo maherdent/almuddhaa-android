@@ -43,20 +43,22 @@ jobs:
       - name: Validate embedded Python sources
         run: python -m py_compile app/src/main/python/*.py tools/export_termux_backup.py
 
-      - name: Inject non-private license configuration
+      - name: Inject email-only license configuration and public key
         env:
-          LICENSE_SERVER_URL: ${{ vars.LICENSE_SERVER_URL }}
           LICENSE_PUBLIC_PEM: ${{ secrets.LICENSE_PUBLIC_PEM }}
         run: |
           python - <<'PYCODE'
           import json, os
           from pathlib import Path
+
           config = {
-              "service_url": os.environ.get("LICENSE_SERVER_URL", "").strip().rstrip("/"),
               "mailbox_email": "",
               "imap_host": "imap.gmail.com",
               "imap_port": 993,
-              "imap_password": ""
+              "imap_password": "",
+              "smtp_host": "smtp.gmail.com",
+              "smtp_port": 465,
+              "smtp_password": ""
           }
           for target in [
               Path("app/src/main/assets/license_client.json"),
@@ -64,9 +66,15 @@ jobs:
           ]:
               target.parent.mkdir(parents=True, exist_ok=True)
               target.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-          public_key = os.environ.get("LICENSE_PUBLIC_PEM", "")
-          if public_key.strip():
-              Path("app/src/main/assets/license_public.pem").write_text(public_key.strip() + "\n", encoding="utf-8")
+
+          public_key = os.environ.get("LICENSE_PUBLIC_PEM", "").strip()
+          if not public_key:
+              raise SystemExit("ERROR: GitHub Secret LICENSE_PUBLIC_PEM is required for email license verification.")
+          if "BEGIN PUBLIC KEY" not in public_key or "END PUBLIC KEY" not in public_key:
+              raise SystemExit("ERROR: LICENSE_PUBLIC_PEM is not a PEM public key.")
+          key_path = Path("app/src/main/assets/license_public.pem")
+          key_path.parent.mkdir(parents=True, exist_ok=True)
+          key_path.write_text(public_key + "\n", encoding="utf-8")
           PYCODE
 
       - name: Build debug APK

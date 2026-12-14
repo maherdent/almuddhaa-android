@@ -141,7 +141,8 @@ public class MainActivity extends Activity {
 
     private boolean isLocalClinicUrl(String url) {
         return url.startsWith("http://127.0.0.1:5000/") || url.startsWith("http://localhost:5000/") ||
-               url.startsWith("http://127.0.0.1:5001/") || url.startsWith("http://localhost:5001/");
+               url.startsWith("http://127.0.0.1:5001/") || url.startsWith("http://localhost:5001/") ||
+               url.startsWith("http://127.0.0.1:5002/") || url.startsWith("http://localhost:5002/");
     }
 
     private WebChromeClient createClinicChromeClient() {
@@ -304,29 +305,56 @@ public class MainActivity extends Activity {
         handler.postDelayed(new Runnable() {
             @Override public void run() {
                 attempts++;
-                if (attempts > 40) {
-                    status.setText("لم يبدأ الخادم بعد. تحقق من الترخيص وسجل التشغيل ثم أعد المحاولة.");
-                    return;
+
+                if (attempts == 41) {
+                    status.setText("بانتظار اكتمال الترخيص أو بدء العيادة...");
                 }
+
                 new Thread(() -> {
                     int readyPort = 0;
+
                     for (int port : new int[]{5000, 5002}) {
                         try {
-                            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:" + port + "/").openConnection();
-                            c.setConnectTimeout(700); c.setReadTimeout(700);
-                            int code = c.getResponseCode(); c.disconnect();
-                            if (code > 0) { readyPort = port; if (port == 5000) break; }
+                            java.net.HttpURLConnection c =
+                                (java.net.HttpURLConnection) new java.net.URL(
+                                    "http://127.0.0.1:" + port + "/"
+                                ).openConnection();
+                            c.setConnectTimeout(700);
+                            c.setReadTimeout(700);
+                            int code = c.getResponseCode();
+                            c.disconnect();
+
+                            if (code > 0) {
+                                readyPort = port;
+                                if (port == 5000) break;
+                            }
                         } catch (Exception ignored) { }
                     }
+
                     final int port = readyPort;
+
                     runOnUiThread(() -> {
+                        String current = webView.getUrl();
+
                         if (port == 5000) {
-                            String current = webView.getUrl();
-                            if (webView.getVisibility() != View.VISIBLE || current == null || !current.startsWith("http://127.0.0.1:5000")) webView.loadUrl("http://127.0.0.1:5000/");
+                            if (webView.getVisibility() != View.VISIBLE ||
+                                current == null ||
+                                !current.startsWith("http://127.0.0.1:5000/")) {
+                                webView.setVisibility(View.VISIBLE);
+                                webView.loadUrl("http://127.0.0.1:5000/");
+                            }
                         } else if (port == 5002) {
-                            if (webView.getVisibility() != View.VISIBLE) webView.loadUrl("http://127.0.0.1:5002/");
+                            if (webView.getVisibility() != View.VISIBLE ||
+                                current == null ||
+                                !current.startsWith("http://127.0.0.1:5002/")) {
+                                webView.setVisibility(View.VISIBLE);
+                                webView.loadUrl("http://127.0.0.1:5002/");
+                            }
                         }
-                        if (port == 0 || port == 5002) handler.postDelayed(this, 2500);
+
+                        if (port != 5000) {
+                            handler.postDelayed(this, 2500);
+                        }
                     });
                 }, "ServerHealthCheck").start();
             }
