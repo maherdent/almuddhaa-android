@@ -32,20 +32,45 @@ public class ClinicServerService extends Service {
         startEmbeddedServer();
     }
 
+
+    private void updateStartupStatus(String message) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            nm.notify(NOTIFICATION_ID, buildNotification(message));
+        }
+        Log.i(TAG, message);
+    }
+
     private void startEmbeddedServer() {
         new Thread(() -> {
             try {
+                updateStartupStatus("المرحلة 1/5: تجهيز ملفات الترخيص...");
                 seedAssetIfMissing("license_client.json", "clinicdata/license_client.json");
                 seedAssetIfMissing("license_public.pem", "clinicdata/license_public.pem");
+
+                updateStartupStatus("المرحلة 2/5: تهيئة رسائل SMS...");
                 AndroidSmsBridge.initialize(getApplicationContext());
-                if (!Python.isStarted()) Python.start(new AndroidPlatform(getApplicationContext()));
+
+                updateStartupStatus("المرحلة 3/5: تشغيل محرك Python...");
+                if (!Python.isStarted()) {
+                    Python.start(new AndroidPlatform(getApplicationContext()));
+                }
+
+                updateStartupStatus("المرحلة 4/5: تحميل خادم العيادة...");
                 PyObject module = Python.getInstance().getModule("android_entry");
-                PyObject result = module.callAttr("start_server", getFilesDir().getAbsolutePath());
-                Log.i(TAG, "Embedded server: " + result);
+
+                updateStartupStatus("المرحلة 5/5: بدء خادم العيادة والترخيص...");
+                PyObject result = module.callAttr(
+                    "start_server",
+                    getFilesDir().getAbsolutePath()
+                );
+
+                updateStartupStatus("بدأ تشغيل Python: " + result.toString());
+
             } catch (Throwable error) {
                 Log.e(TAG, "Unable to start embedded Python server", error);
-                NotificationManager nm = getSystemService(NotificationManager.class);
-                if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification("تعذر تشغيل الخادم؛ راجع سجل التشغيل"));
+                updateStartupStatus("فشل التشغيل: " +
+                    error.getClass().getSimpleName());
             }
         }, "PythonBootstrap").start();
     }
